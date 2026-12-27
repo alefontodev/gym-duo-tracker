@@ -105,3 +105,12 @@ export function formatVolume(volumeKg: number): string {
   }
   return `${Math.round(volumeKg)} kg`;
 }
+
+/** Stima 1RM con formula di Epley (affidabile fino a ~12 ripetizioni). */
+export function estimateOneRepMax(weightKg: number, reps: number): number {
+  if (!weightKg || weightKg <= 0 || !reps || reps <= 0) return 0;
+  if (reps === 1) return Math.round(weightKg * 10) / 10;
+  const clampedReps = Math.min(reps, 30);
+  return Math.round(weightKg * (1 + clampedReps / 30) * 10) / 10;
+}
+

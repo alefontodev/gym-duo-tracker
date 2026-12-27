@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, CheckCircle2, Dumbbell, Loader2, ShieldCheck, XCircle } from 'lucide-react';
-import { pingBackend } from '../lib/api';
+import { normalizeUrl, pingBackend } from '../lib/api';
 import type { AppSettings } from '../types';
 
 interface OnboardingProps {
@@ -19,7 +19,9 @@ export function Onboarding({ initialSettings, onComplete }: OnboardingProps) {
   const handleTest = async () => {
     setTesting(true);
     setTestStatus(null);
-    const res = await pingBackend(webAppUrl, secretToken);
+    const cleaned = normalizeUrl(webAppUrl);
+    if (cleaned && cleaned !== webAppUrl) setWebAppUrl(cleaned);
+    const res = await pingBackend(cleaned || webAppUrl, secretToken);
     setTestStatus(res);
     setTesting(false);
   };
@@ -34,7 +36,7 @@ export function Onboarding({ initialSettings, onComplete }: OnboardingProps) {
 
     await onComplete({
       userName: cleanName,
-      webAppUrl: skipCloud ? '' : webAppUrl.trim(),
+      webAppUrl: skipCloud ? '' : normalizeUrl(webAppUrl),
       secretToken: skipCloud ? '' : secretToken.trim(),
       onboardingCompleted: true,
     });
@@ -95,7 +97,11 @@ export function Onboarding({ initialSettings, onComplete }: OnboardingProps) {
                 URL Web App Apps Script
               </label>
               <input
-                type="url"
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 value={webAppUrl}
                 onChange={(e) => {
                   setWebAppUrl(e.target.value);

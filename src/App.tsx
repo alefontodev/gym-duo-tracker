@@ -3,6 +3,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { ActiveWorkout } from './components/ActiveWorkout';
 import { BottomNav } from './components/BottomNav';
+import { ExerciseProgressView } from './components/ExerciseProgressView';
 import { HistoryView, type HistoryScope } from './components/HistoryView';
 import { HomeView } from './components/HomeView';
 import { Onboarding } from './components/Onboarding';
@@ -104,10 +105,13 @@ export function App() {
         <>
           <ActiveWorkout
             draft={state.draft}
+            allExercises={state.allExercises}
             defaultRestSec={state.settings.defaultRestSec}
             autoStartRestTimer={state.settings.autoStartRestTimer}
             vibrateEnabled={state.settings.vibrateEnabled}
             getLastSetsForExercise={state.getLastSetsForExercise}
+            onCreateCustomExercise={state.addCustomExercise}
+            onDeleteCustomExercise={state.deleteCustomExercise}
             onUpdateDraft={state.updateDraft}
             onStartRestTimer={timer.start}
             onFinish={async (d) => {
@@ -147,6 +151,12 @@ export function App() {
           }
           onBack={() => setSelectedWorkoutId(null)}
           onRetrySync={() => void state.syncPending(true)}
+          onSaveAsTemplate={() => {
+            void state.saveWorkoutAsTemplate(selectedWorkout).then(() => {
+              setSelectedWorkoutId(null);
+              setActiveTab('templates');
+            });
+          }}
           onDeleteLocal={() => {
             const id = selectedWorkout.workout_id;
             setSelectedWorkoutId(null);
@@ -186,6 +196,9 @@ export function App() {
           {activeTab === 'templates' && (
             <TemplatesView
               templates={state.templates}
+              allExercises={state.allExercises}
+              onCreateCustomExercise={state.addCustomExercise}
+              onDeleteCustomExercise={state.deleteCustomExercise}
               onStartTemplate={(tpl) => {
                 state.startWorkout(tpl);
                 setWorkoutScreenOpen(true);
@@ -210,6 +223,10 @@ export function App() {
             />
           )}
 
+          {activeTab === 'progress' && (
+            <ExerciseProgressView settings={state.settings} workouts={state.workouts} />
+          )}
+
           {activeTab === 'settings' && (
             <SettingsView
               settings={state.settings}
@@ -217,11 +234,11 @@ export function App() {
               onSaveSettings={async (patch) => {
                 await state.updateSettings(patch);
               }}
+              onImportWorkouts={state.importWorkouts}
               onToast={state.showToast}
             />
           )}
 
-          {/* Se il timer sta correndo mentre navighi, resta comunque visibile */}
           {(timer.isRunning || timer.finishedFlag) && (
             <RestTimerBar
               isRunning={timer.isRunning}

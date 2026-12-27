@@ -1,4 +1,10 @@
-import type { ActiveDraft, AppSettings, Workout, WorkoutTemplate } from '../types';
+import type {
+  ActiveDraft,
+  AppSettings,
+  ExerciseCatalogItem,
+  Workout,
+  WorkoutTemplate,
+} from '../types';
 import { DEFAULT_TEMPLATES } from './templates';
 
 const DB_NAME = 'gymduo-db';
@@ -12,6 +18,7 @@ const LS_KEYS = {
   draft: 'gymduo_draft_v1',
   workouts: 'gymduo_workouts_v1',
   templates: 'gymduo_templates_v1',
+  customExercises: 'gymduo_custom_exercises_v1',
 };
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -143,7 +150,7 @@ async function idbReplaceAll<T>(storeName: string, items: T[]): Promise<boolean>
   });
 }
 
-// --- Settings --- (localStorage sincrona per zero flash all'avvio + copia in IDB)
+// --- Settings ---
 export function loadSettingsSync(): AppSettings {
   return { ...DEFAULT_SETTINGS, ...lsGet<Partial<AppSettings>>(LS_KEYS.settings, {}) };
 }
@@ -161,13 +168,22 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
   }
 }
 
-// --- Active Draft --- (autosalvataggio istantaneo sincrono su localStorage!)
+// --- Active Draft ---
 export function loadDraftSync(): ActiveDraft | null {
   return lsGet<ActiveDraft | null>(LS_KEYS.draft, null);
 }
 
 export function saveDraftSync(draft: ActiveDraft | null): void {
   lsSet(LS_KEYS.draft, draft);
+}
+
+// --- Custom Exercises ---
+export function loadCustomExercisesSync(): ExerciseCatalogItem[] {
+  return lsGet<ExerciseCatalogItem[]>(LS_KEYS.customExercises, []);
+}
+
+export function saveCustomExercisesSync(items: ExerciseCatalogItem[]): void {
+  lsSet(LS_KEYS.customExercises, items);
 }
 
 // --- Workouts ---
@@ -204,7 +220,6 @@ export async function loadTemplates(): Promise<WorkoutTemplate[]> {
   const fromLs = lsGet<WorkoutTemplate[]>(LS_KEYS.templates, []);
   if (fromLs.length > 0) return fromLs;
 
-  // Prima esecuzione: seed schede predefinite
   await saveAllTemplates(DEFAULT_TEMPLATES);
   return DEFAULT_TEMPLATES;
 }
@@ -212,8 +227,4 @@ export async function loadTemplates(): Promise<WorkoutTemplate[]> {
 export async function saveAllTemplates(templates: WorkoutTemplate[]): Promise<void> {
   await idbReplaceAll(STORE_TEMPLATES, templates);
   lsSet(LS_KEYS.templates, templates);
-}
-
-export async function clearLocalTimerEnd(): Promise<void> {
-  lsSet('gymduo_timer_v1', null);
 }

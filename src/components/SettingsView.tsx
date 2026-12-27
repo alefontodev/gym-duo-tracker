@@ -1,19 +1,22 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   Loader2,
   Save,
   ShieldCheck,
+  Upload,
   XCircle,
 } from 'lucide-react';
-import { pingBackend } from '../lib/api';
+import { normalizeUrl, pingBackend } from '../lib/api';
+import { parseHevyCsv } from '../lib/hevyImport';
 import type { AppSettings, Workout } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
   workouts: Workout[];
   onSaveSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  onImportWorkouts: (items: Workout[]) => Promise<void>;
   onToast: (msg: string, tone: 'success' | 'error' | 'info') => void;
 }
 
@@ -21,6 +24,7 @@ export function SettingsView({
   settings,
   workouts,
   onSaveSettings,
+  onImportWorkouts,
   onToast,
 }: SettingsViewProps) {
   const [userName, setUserName] = useState(settings.userName);
@@ -33,11 +37,15 @@ export function SettingsView({
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [syncHevyToSheet, setSyncHevyToSheet] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSave = async () => {
+    const cleanUrl = normalizeUrl(webAppUrl);
+    setWebAppUrl(cleanUrl);
     await onSaveSettings({
       userName: userName.trim() || 'Io',
-      webAppUrl: webAppUrl.trim(),
+      webAppUrl: cleanUrl,
       secretToken: secretToken.trim(),
       defaultRestSec: Math.max(15, Math.min(600, Number(defaultRestSec) || 90)),
       autoStartRestTimer,
@@ -50,9 +58,42 @@ export function SettingsView({
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
-    const res = await pingBackend(webAppUrl, secretToken);
+    const cleaned = normalizeUrl(webAppUrl);
+    if (cleaned && cleaned !== webAppUrl) setWebAppUrl(cleaned);
+    const res = await pingBackend(cleaned || webAppUrl, secretToken);
     setTestResult(res);
+    if (res.ok) {
+      // Salviamo automaticamente l'URL validato così non rischi di dimenticarlo
+      await onSaveSettings({
+        webAppUrl: res.normalizedUrl || cleaned,
+        secretToken: secretToken.trim(),
+        userName: userName.trim() || 'Io',
+      });
+    }
     setTesting(false);
+  };
+
+  const handleHevyFileChange = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const res = parseHevyCsv(text, userName.trim() || settings.userName || 'Io', syncHevyToSheet);
+      if (res.workouts.length === 0) {
+        onToast(res.message, 'error');
+        return;
+      }
+      await onImportWorkouts(res.workouts);
+      onToast(
+        syncHevyToSheet
+          ? `${res.message} Messi in coda per l’invio al foglio.`
+          : `${res.message} Salvati in locale.`,
+        'success',
+      );
+    } catch {
+      onToast('Impossibile leggere il file CSV selezionato.', 'error');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
   };
 
   const handleExportJson = () => {
@@ -76,7 +117,7 @@ export function SettingsView({
     <div className="mx-auto w-full max-w-lg space-y-5 px-4 pt-safe pb-nav-safe">
       <header className="pt-1">
         <h1 className="text-2xl font-bold tracking-tight text-zinc-50">Impostazioni</h1>
-        <p className="text-xs text-zinc-400">Profilo locale, Google Sheets e preferenze timer</p>
+        <p className="text-xs text-zinc-400">Profilo locale, Google Sheets, Hevy e timer</p>
       </header>
 
       <section className="space-y-4 rounded-3xl border border-zinc-800 bg-zinc-900/75 p-4">
@@ -98,7 +139,11 @@ export function SettingsView({
             URL Web App (Apps Script)
           </label>
           <input
-            type="url"
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
             value={webAppUrl}
             onChange={(e) => {
               setWebAppUrl(e.target.value);
@@ -131,7 +176,11 @@ export function SettingsView({
           disabled={testing}
           className="flex w-full items-center justify-center gap-2 rounded-2xl border border-zinc-700 bg-zinc-800 py-2.5 text-sm font-semibold text-zinc-100 active:bg-zinc-700 disabled:opacity-60"
         >
-          {testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4 text-emerald-400" />}
+          {testing ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+          )}
           Testa connessione
         </button>
 
@@ -148,7 +197,7 @@ export function SettingsView({
             ) : (
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
             )}
-            <span>{testResult.message}</span>
+            <span className="break-words">{testResult.message}</span>
           </div>
         )}
       </section>
@@ -215,11 +264,46 @@ export function SettingsView({
         Salva impostazioni
       </button>
 
+      {/* Importa CSV da Hevy */}
+      <section className="space-y-3 rounded-3xl border border-zinc-800 bg-zinc-900/60 p-4">
+        <div>
+          <h2 className="text-sm font-bold text-zinc-100">Importa storico da Hevy (CSV)</h2>
+          <p className="mt-0.5 text-xs text-zinc-400">
+            In Hevy: Profilo → Impostazioni → Esporta e importa dati → Esporta allenamenti.
+          </p>
+        </div>
+
+        <ToggleRow
+          label="Invia anche al Foglio Google"
+          description="Metti gli allenamenti importati in coda per sincronizzarli"
+          checked={syncHevyToSheet}
+          onChange={setSyncHevyToSheet}
+        />
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".csv,text/csv"
+          className="hidden"
+          onChange={(e) => void handleHevyFileChange(e.target.files?.[0])}
+        />
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-zinc-700 bg-zinc-800 py-2.5 text-sm font-semibold text-zinc-100 active:bg-zinc-700"
+        >
+          <Upload className="h-4 w-4 text-emerald-400" />
+          Seleziona file CSV di Hevy
+        </button>
+      </section>
+
       <section className="rounded-3xl border border-zinc-800 bg-zinc-900/50 p-4">
         <div className="flex items-center justify-between gap-3">
           <div>
             <p className="text-sm font-semibold text-zinc-200">Backup locale</p>
-            <p className="text-xs text-zinc-500">{workouts.length} allenamenti salvati sul telefono</p>
+            <p className="text-xs text-zinc-500">
+              {workouts.length} allenamenti salvati sul telefono
+            </p>
           </div>
           <button
             type="button"

@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  BookmarkPlus,
   CheckCircle2,
   ChevronLeft,
   Clock3,
@@ -20,6 +21,7 @@ interface WorkoutDetailProps {
   isMine: boolean;
   onBack: () => void;
   onRetrySync: () => void;
+  onSaveAsTemplate: () => void;
   onDeleteLocal: () => void;
 }
 
@@ -28,6 +30,7 @@ export function WorkoutDetail({
   isMine,
   onBack,
   onRetrySync,
+  onSaveAsTemplate,
   onDeleteLocal,
 }: WorkoutDetailProps) {
   const stats = calcWorkoutStats(workout);
@@ -143,6 +146,7 @@ export function WorkoutDetail({
             >
               <div className="border-b border-zinc-800/80 px-4 py-3">
                 <h2 className="text-base font-bold text-zinc-100">{ex.name}</h2>
+                {ex.note && <p className="mt-0.5 text-xs text-zinc-400">{ex.note}</p>}
               </div>
               <div className="divide-y divide-zinc-800/50 px-4">
                 {ex.sets.map((s) => (
@@ -150,7 +154,24 @@ export function WorkoutDetail({
                     key={s.serie_num}
                     className="flex items-center justify-between py-2.5 text-sm"
                   >
-                    <span className="font-mono text-xs text-zinc-500">Serie {s.serie_num}</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-xs text-zinc-500">Serie {s.serie_num}</span>
+                      {s.setType === 'warmup' && (
+                        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                          W
+                        </span>
+                      )}
+                      {s.setType === 'drop' && (
+                        <span className="rounded bg-purple-500/20 px-1.5 py-0.5 text-[10px] font-bold text-purple-300">
+                          D
+                        </span>
+                      )}
+                      {s.setType === 'failure' && (
+                        <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] font-bold text-red-300">
+                          F
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-3 font-mono font-semibold text-zinc-100">
                       <span>{s.peso_kg} kg</span>
                       <span className="text-zinc-600">×</span>
@@ -166,6 +187,15 @@ export function WorkoutDetail({
         <p className="text-center font-mono text-[10px] text-zinc-600">
           ID: {workout.workout_id}
         </p>
+
+        <button
+          type="button"
+          onClick={onSaveAsTemplate}
+          className="flex w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 py-3 text-xs font-bold text-emerald-300 active:bg-emerald-500/20"
+        >
+          <BookmarkPlus className="h-4 w-4" />
+          Usa come scheda locale
+        </button>
 
         <button
           type="button"

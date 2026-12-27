@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Network } from '@capacitor/network';
-import {
-  fetchWorkoutsFromSheet,
-  pushWorkoutToSheet,
-} from '../lib/api';
+import { fetchWorkoutsFromSheet, pushWorkoutToSheet } from '../lib/api';
+import { EXERCISE_SUGGESTIONS } from '../lib/exercises';
 import {
   deleteWorkoutById,
+  loadCustomExercisesSync,
   loadDraftSync,
   loadSettingsSync,
   loadTemplates,
   loadWorkouts,
   saveAllTemplates,
   saveAllWorkouts,
+  saveCustomExercisesSync,
   saveDraftSync,
   saveSettings,
   upsertWorkout,
@@ -21,7 +21,10 @@ import { generateId, getTodayISODate, parseNumberInput } from '../lib/utils';
 import type {
   ActiveDraft,
   AppSettings,
+  EquipmentType,
+  ExerciseCatalogItem,
   ExerciseItem,
+  MuscleGroup,
   Workout,
   WorkoutExerciseRemote,
   WorkoutTemplate,
@@ -36,7 +39,6 @@ export interface ToastMessage {
 function mergeWorkouts(local: Workout[], remote: Workout[]): Workout[] {
   const byId = new Map<string, Workout>();
 
-  // Manteniamo prima gli allenamenti locali (così eventuali pending/error non vengono sovrascritti!)
   for (const w of local) {
     byId.set(w.workout_id, w);
   }
@@ -46,7 +48,6 @@ function mergeWorkouts(local: Workout[], remote: Workout[]): Workout[] {
     if (!existing) {
       byId.set(rw.workout_id, rw);
     } else if (existing.syncStatus === 'pending' || existing.syncStatus === 'error') {
-      // Se è già presente sul server lo consideriamo sincronizzato
       byId.set(rw.workout_id, {
         ...existing,
         syncStatus: 'synced',
@@ -69,6 +70,9 @@ export function useAppState() {
   const [settings, setSettingsState] = useState<AppSettings>(() => loadSettingsSync());
   const [workouts, setWorkouts] = useState<Workout[]>([]);
   const [templates, setTemplates] = useState<WorkoutTemplate[]>([]);
+  const [customExercises, setCustomExercises] = useState<ExerciseCatalogItem[]>(() =>
+    loadCustomExercisesSync(),
+  );
   const [draft, setDraftState] = useState<ActiveDraft | null>(() => loadDraftSync());
   const [isLoaded, setIsLoaded] = useState(false);
 
@@ -97,7 +101,6 @@ export function useAppState() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Caricamento iniziale da IndexedDB / localStorage
   useEffect(() => {
     let active = true;
     Promise.all([loadWorkouts(), loadTemplates()]).then(([loadedWorkouts, loadedTemplates]) => {
@@ -111,7 +114,6 @@ export function useAppState() {
     };
   }, []);
 
-  // Monitoraggio stato rete (web + Capacitor Network)
   const syncPendingRef = useRef<() => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -150,15 +152,17 @@ export function useAppState() {
     };
   }, []);
 
-  // Autosalvataggio istantaneo della bozza in corso
-  const updateDraft = useCallback((updater: ActiveDraft | null | ((prev: ActiveDraft | null) => ActiveDraft | null)) => {
-    setDraftState((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      const stamped = next ? { ...next, updatedAt: new Date().toISOString() } : null;
-      saveDraftSync(stamped);
-      return stamped;
-    });
-  }, []);
+  const updateDraft = useCallback(
+    (updater: ActiveDraft | null | ((prev: ActiveDraft | null) => ActiveDraft | null)) => {
+      setDraftState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        const stamped = next ? { ...next, updatedAt: new Date().toISOString() } : null;
+        saveDraftSync(stamped);
+        return stamped;
+      });
+    },
+    [],
+  );
 
   const updateSettings = useCallback(async (patch: Partial<AppSettings>) => {
     const next = { ...settingsRef.current, ...patch };
@@ -167,7 +171,50 @@ export function useAppState() {
     return next;
   }, []);
 
-  // Sincronizzazione coda pending -> Google Sheets
+  // Catalogo completo = esercizi personalizzati + libreria predefinita
+  const allExercises = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: ExerciseCatalogItem[] = [];
+    for (const item of [...customExercises, ...EXERCISE_SUGGESTIONS]) {
+      const key = item.name.trim().toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      merged.push(item);
+    }
+    return merged;
+  }, [customExercises]);
+
+  const addCustomExercise = useCallback(
+    (name: string, group: MuscleGroup, equipment: EquipmentType): ExerciseCatalogItem => {
+      const item: ExerciseCatalogItem = {
+        id: generateId(),
+        name: name.trim(),
+        group,
+        equipment,
+        isCustom: true,
+      };
+      setCustomExercises((prev) => {
+        const next = [
+          item,
+          ...prev.filter((e) => e.name.trim().toLowerCase() !== item.name.toLowerCase()),
+        ];
+        saveCustomExercisesSync(next);
+        return next;
+      });
+      showToast(`Esercizio "${item.name}" aggiunto alla tua libreria.`, 'success');
+      return item;
+    },
+    [showToast],
+  );
+
+  const deleteCustomExercise = useCallback((id: string) => {
+    setCustomExercises((prev) => {
+      const next = prev.filter((e) => e.id !== id);
+      saveCustomExercisesSync(next);
+      return next;
+    });
+  }, []);
+
   const syncPending = useCallback(
     async (manual = false) => {
       if (isSyncingRef.current) return;
@@ -203,7 +250,6 @@ export function useAppState() {
       const updatedMap = new Map<string, Workout>();
 
       try {
-        // Invio sequenziale per non saturare Apps Script lock
         for (const w of pending) {
           const res = await pushWorkoutToSheet(
             currentSettings.webAppUrl,
@@ -252,7 +298,6 @@ export function useAppState() {
 
   syncPendingRef.current = syncPending;
 
-  // Download allenamenti aggiornati (miei + del mio amico) dal foglio comune
   const refreshFromRemote = useCallback(
     async (silent = false) => {
       const currentSettings = settingsRef.current;
@@ -267,7 +312,6 @@ export function useAppState() {
 
       setIsRefreshing(true);
       try {
-        // Proviamo prima a svuotare la coda locale in sospeso
         if (workoutsRef.current.some((w) => w.syncStatus !== 'synced')) {
           await syncPending(false);
         }
@@ -297,7 +341,6 @@ export function useAppState() {
     [showToast, syncPending, updateSettings],
   );
 
-  // Avvio nuovo allenamento vuoto o da template
   const startWorkout = useCallback(
     (template?: WorkoutTemplate) => {
       const now = new Date().toISOString();
@@ -305,12 +348,15 @@ export function useAppState() {
         ? template.exercises.map((ex) => ({
             id: generateId(),
             name: ex.name,
+            note: ex.note,
+            restSec: ex.restSec,
             sets: Array.from({ length: Math.max(1, ex.defaultSets) }).map((_, idx) => ({
               id: generateId(),
               serie_num: idx + 1,
               peso_kg: ex.defaultWeight ?? '',
               ripetizioni: ex.targetReps.match(/^\d+$/) ? ex.targetReps : '',
               completed: false,
+              setType: 'normal',
             })),
           }))
         : [];
@@ -329,7 +375,6 @@ export function useAppState() {
     [updateDraft],
   );
 
-  // Salvataggio allenamento completato (local-first -> pending -> POST)
   const finishWorkout = useCallback(
     async (draftToSave: ActiveDraft): Promise<Workout> => {
       const completedExercises: WorkoutExerciseRemote[] = [];
@@ -338,8 +383,6 @@ export function useAppState() {
         const cleanName = ex.name.trim();
         if (!cleanName) continue;
 
-        // Salviamo le serie spuntate come completate; se l'utente non ha spuntato nulla
-        // ma ha comunque inserito peso o ripetizioni, le salviamo lo stesso per non perdere dati.
         const explicitlyCompleted = ex.sets.filter((s) => s.completed);
         const candidates =
           explicitlyCompleted.length > 0
@@ -350,11 +393,13 @@ export function useAppState() {
 
         completedExercises.push({
           name: cleanName,
+          note: ex.note?.trim() || undefined,
           sets: candidates.map((s, idx) => ({
             serie_num: idx + 1,
             peso_kg: parseNumberInput(s.peso_kg),
             ripetizioni: Math.round(parseNumberInput(s.ripetizioni)),
-            note: s.note?.trim() || '',
+            setType: s.setType || 'normal',
+            note: s.note?.trim() || undefined,
           })),
         });
       }
@@ -378,12 +423,10 @@ export function useAppState() {
         source: 'local',
       };
 
-      // 1. Salva subito in locale (approccio local-first)
       await upsertWorkout(workout);
       setWorkouts((prev) => [workout, ...prev.filter((w) => w.workout_id !== workout.workout_id)]);
       updateDraft(null);
 
-      // 2. Prova subito la sincronizzazione HTTP POST
       const cs = settingsRef.current;
       if (navigator.onLine && cs.webAppUrl.trim() && cs.secretToken.trim()) {
         const res = await pushWorkoutToSheet(cs.webAppUrl, cs.secretToken, workout);
@@ -409,7 +452,16 @@ export function useAppState() {
     [showToast, updateDraft],
   );
 
-  // Elimina solo la copia locale (utile per test o bozze sbagliate)
+  const importWorkouts = useCallback(
+    async (imported: Workout[]) => {
+      if (imported.length === 0) return;
+      const merged = mergeWorkouts(workoutsRef.current, imported);
+      setWorkouts(merged);
+      await saveAllWorkouts(merged);
+    },
+    [],
+  );
+
   const removeLocalWorkout = useCallback(
     async (workoutId: string) => {
       await deleteWorkoutById(workoutId);
@@ -419,7 +471,6 @@ export function useAppState() {
     [showToast],
   );
 
-  // Gestione schede / template
   const saveTemplate = useCallback(
     async (template: WorkoutTemplate) => {
       setTemplates((prev) => {
@@ -433,6 +484,33 @@ export function useAppState() {
       showToast('Scheda salvata in locale.', 'success');
     },
     [showToast],
+  );
+
+  const saveWorkoutAsTemplate = useCallback(
+    async (workout: Workout) => {
+      const now = new Date().toISOString();
+      const tpl: WorkoutTemplate = {
+        id: generateId(),
+        name: workout.nome_workout || 'Scheda salvata',
+        description: `Creata da sessione del ${workout.data}`,
+        createdAt: now,
+        updatedAt: now,
+        exercises: workout.exercises.map((ex) => {
+          const firstNormal = ex.sets.find((s) => s.setType !== 'warmup') ?? ex.sets[0];
+          return {
+            id: generateId(),
+            name: ex.name,
+            defaultSets: Math.max(1, ex.sets.length),
+            targetReps: firstNormal?.ripetizioni ? String(firstNormal.ripetizioni) : '8-10',
+            defaultWeight: firstNormal?.peso_kg ? String(firstNormal.peso_kg) : undefined,
+            note: ex.note,
+          };
+        }),
+      };
+      await saveTemplate(tpl);
+      return tpl;
+    },
+    [saveTemplate],
   );
 
   const deleteTemplate = useCallback(
@@ -452,32 +530,34 @@ export function useAppState() {
     [workouts],
   );
 
-  // Trova l'ultimo peso registrato dall'utente per un esercizio (molto comodo in palestra!)
-  const getLastSetsForExercise = useCallback(
-    (exerciseName: string) => {
-      const target = exerciseName.trim().toLowerCase();
-      const me = settingsRef.current.userName.trim().toLowerCase();
-      if (!target) return null;
-      for (const w of workoutsRef.current) {
-        if (me && w.utente.trim().toLowerCase() !== me) continue;
-        const found = w.exercises.find((e) => e.name.trim().toLowerCase() === target);
-        if (found && found.sets.length > 0) {
-          return { date: w.data, sets: found.sets };
-        }
+  const getLastSetsForExercise = useCallback((exerciseName: string) => {
+    const target = exerciseName.trim().toLowerCase();
+    const me = settingsRef.current.userName.trim().toLowerCase();
+    if (!target) return null;
+    for (const w of workoutsRef.current) {
+      if (me && w.utente.trim().toLowerCase() !== me) continue;
+      const found = w.exercises.find((e) => e.name.trim().toLowerCase() === target);
+      if (found && found.sets.length > 0) {
+        return { date: w.data, sets: found.sets };
       }
-      return null;
-    },
-    [],
-  );
+    }
+    return null;
+  }, []);
 
   return {
     isLoaded,
     settings,
     updateSettings,
     workouts,
+    importWorkouts,
     templates,
     saveTemplate,
+    saveWorkoutAsTemplate,
     deleteTemplate,
+    allExercises,
+    customExercises,
+    addCustomExercise,
+    deleteCustomExercise,
     draft,
     updateDraft,
     startWorkout,

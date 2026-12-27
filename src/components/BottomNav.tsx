@@ -1,4 +1,4 @@
-import { ClipboardList, History, Home, Settings } from 'lucide-react';
+import { ClipboardList, History, Home, Settings, TrendingUp } from 'lucide-react';
 import type { AppTab } from '../types';
 
 interface BottomNavProps {
@@ -11,7 +11,8 @@ const ITEMS: Array<{ id: AppTab; label: string; icon: typeof Home }> = [
   { id: 'home', label: 'Allena', icon: Home },
   { id: 'templates', label: 'Schede', icon: ClipboardList },
   { id: 'history', label: 'Storico', icon: History },
-  { id: 'settings', label: 'Impostazioni', icon: Settings },
+  { id: 'progress', label: 'Progressi', icon: TrendingUp },
+  { id: 'settings', label: 'Opzioni', icon: Settings },
 ];
 
 export function BottomNav({ activeTab, onChange, pendingCount }: BottomNavProps) {
@@ -21,7 +22,7 @@ export function BottomNav({ activeTab, onChange, pendingCount }: BottomNavProps)
       style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 8px)' }}
       aria-label="Navigazione principale"
     >
-      <div className="mx-auto flex max-w-lg items-center justify-around px-2 pt-2">
+      <div className="mx-auto flex max-w-lg items-center justify-around px-1 pt-2">
         {ITEMS.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
@@ -42,7 +43,7 @@ export function BottomNav({ activeTab, onChange, pendingCount }: BottomNavProps)
                   </span>
                 )}
               </div>
-              <span className="text-[11px] font-medium leading-none">{item.label}</span>
+              <span className="text-[10px] font-medium leading-none">{item.label}</span>
             </button>
           );
         })}

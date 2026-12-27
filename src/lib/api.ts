@@ -1,8 +1,9 @@
-import type { Workout, WorkoutExerciseRemote } from '../types';
+import type { SetType, Workout, WorkoutExerciseRemote, WorkoutSetRemote } from '../types';
 
 export interface ApiPingResult {
   ok: boolean;
   message: string;
+  normalizedUrl?: string;
   totalRows?: number;
 }
 
@@ -30,20 +31,133 @@ interface RemoteWorkoutPayload {
   exercises?: WorkoutExerciseRemote[];
 }
 
-function normalizeUrl(raw: string): string {
-  return raw.trim();
+/**
+ * Pulisce l'URL da spazi, caratteri invisibili (zero-width, NBSP, a capo),
+ * virgolette accidentali o testo extra copiato da Android/iOS.
+ */
+export function normalizeUrl(raw: string): string {
+  if (!raw) return '';
+  let cleaned = raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF\u00A0\r\n\t]/g, '')
+    .trim();
+
+  // Rimuove eventuali virgolette attorno
+  cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, '').trim();
+
+  // Se il testo contiene un URL https://... in mezzo ad altre parole, lo estrae
+  const urlMatch = cleaned.match(/https?:\/\/[^\s"'<>]+/i);
+  if (urlMatch) {
+    cleaned = urlMatch[0];
+  } else if (/^script\.google\.com\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+
+  // Rimuove spazi residui interni accidentali
+  cleaned = cleaned.replace(/\s+/g, '');
+
+  return cleaned;
 }
 
-function isValidAppsScriptUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      parsed.pathname.length > 1
-    );
-  } catch {
-    return false;
+function validateAppsScriptUrl(raw: string): { ok: boolean; url: string; reason?: string } {
+  const url = normalizeUrl(raw);
+  if (!url) {
+    return { ok: false, url, reason: 'Incolla l’URL completo della Web App (es. https://script.google.com/macros/s/.../exec).' };
   }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return {
+      ok: false,
+      url,
+      reason: `Formato URL non riconosciuto (ricevuti ${url.length} caratteri: "${url.slice(0, 18)}...${url.slice(-10)}").`,
+    };
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, url, reason: 'L’URL deve iniziare con https://' };
+  }
+
+  if (parsed.pathname.length <= 1) {
+    return { ok: false, url, reason: 'URL incompleto: manca il percorso /macros/s/.../exec.' };
+  }
+
+  if (parsed.hostname.includes('docs.google.com')) {
+    return {
+      ok: false,
+      url,
+      reason: 'Hai incollato il link del Foglio Google! Devi incollare l’URL della Web App Apps Script (script.google.com/.../exec).',
+    };
+  }
+
+  if (parsed.pathname.endsWith('/dev')) {
+    return {
+      ok: false,
+      url,
+      reason: 'Hai incollato l’URL /dev di test. Usa l’URL di deployment che termina con /exec.',
+    };
+  }
+
+  return { ok: true, url: parsed.toString() };
+}
+
+/**
+ * Codifica in modo leggibile il tipo di serie e la nota esercizio dentro la colonna `note`
+ * mantenendo piena compatibilità con il Foglio Google esistente (10 colonne invariate!).
+ */
+function encodeSetNote(setType?: SetType, setNote?: string, exNote?: string, isFirstSet = false): string {
+  const parts: string[] = [];
+  if (setType === 'warmup') parts.push('[W]');
+  else if (setType === 'drop') parts.push('[D]');
+  else if (setType === 'failure') parts.push('[F]');
+
+  if (isFirstSet && exNote && exNote.trim()) {
+    parts.push(`[ES: ${exNote.trim()}]`);
+  }
+  if (setNote && setNote.trim()) {
+    parts.push(setNote.trim());
+  }
+  return parts.join(' ').trim();
+}
+
+function decodeExerciseFromRemote(ex: WorkoutExerciseRemote): WorkoutExerciseRemote {
+  let exerciseNote = ex.note || '';
+  const sets: WorkoutSetRemote[] = (ex.sets || []).map((s) => {
+    let rawNote = String(s.note || '').trim();
+    let setType: SetType = s.setType || 'normal';
+
+    if (rawNote.startsWith('[W]')) {
+      setType = 'warmup';
+      rawNote = rawNote.slice(3).trim();
+    } else if (rawNote.startsWith('[D]')) {
+      setType = 'drop';
+      rawNote = rawNote.slice(3).trim();
+    } else if (rawNote.startsWith('[F]')) {
+      setType = 'failure';
+      rawNote = rawNote.slice(3).trim();
+    }
+
+    const exMatch = rawNote.match(/^\[ES:\s*([^\]]+)\]\s*(.*)$/);
+    if (exMatch) {
+      if (!exerciseNote) exerciseNote = exMatch[1].trim();
+      rawNote = exMatch[2].trim();
+    }
+
+    return {
+      serie_num: s.serie_num,
+      peso_kg: s.peso_kg,
+      ripetizioni: s.ripetizioni,
+      setType,
+      note: rawNote || undefined,
+    };
+  });
+
+  return {
+    name: ex.name,
+    note: exerciseNote || undefined,
+    sets,
+  };
 }
 
 async function fetchWithTimeout(
@@ -83,16 +197,16 @@ async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
 }
 
 export async function pingBackend(webAppUrl: string, token: string): Promise<ApiPingResult> {
-  const url = normalizeUrl(webAppUrl);
-  if (!isValidAppsScriptUrl(url)) {
-    return { ok: false, message: 'URL della Web App non valido.' };
+  const check = validateAppsScriptUrl(webAppUrl);
+  if (!check.ok) {
+    return { ok: false, message: check.reason || 'URL della Web App non valido.' };
   }
   if (!token.trim()) {
     return { ok: false, message: 'Inserisci il token segreto condiviso.' };
   }
 
   try {
-    const target = new URL(url);
+    const target = new URL(check.url);
     target.searchParams.set('action', 'ping');
     target.searchParams.set('token', token.trim());
 
@@ -109,6 +223,7 @@ export async function pingBackend(webAppUrl: string, token: string): Promise<Api
     }
     return {
       ok: true,
+      normalizedUrl: check.url,
       totalRows: typeof json.totalRows === 'number' ? json.totalRows : undefined,
       message: `Connessione riuscita! (${Number(json.totalRows ?? 0)} serie salvate sul foglio)`,
     };
@@ -122,13 +237,23 @@ export async function pushWorkoutToSheet(
   token: string,
   workout: Workout,
 ): Promise<ApiPushResult> {
-  const url = normalizeUrl(webAppUrl);
-  if (!isValidAppsScriptUrl(url)) {
-    return { ok: false, message: 'URL Web App non configurato o non valido.' };
+  const check = validateAppsScriptUrl(webAppUrl);
+  if (!check.ok) {
+    return { ok: false, message: check.reason || 'URL Web App non configurato o non valido.' };
   }
   if (!token.trim()) {
     return { ok: false, message: 'Token segreto non configurato.' };
   }
+
+  const encodedExercises = workout.exercises.map((ex) => ({
+    name: ex.name,
+    sets: ex.sets.map((s, idx) => ({
+      serie_num: s.serie_num,
+      peso_kg: s.peso_kg,
+      ripetizioni: s.ripetizioni,
+      note: encodeSetNote(s.setType, s.note, ex.note, idx === 0),
+    })),
+  }));
 
   const body = JSON.stringify({
     token: token.trim(),
@@ -139,15 +264,13 @@ export async function pushWorkoutToSheet(
       utente: workout.utente,
       nome_workout: workout.nome_workout,
       note: workout.note || '',
-      exercises: workout.exercises,
+      exercises: encodedExercises,
     },
   });
 
   try {
-    // Usiamo text/plain;charset=utf-8 per evitare la richiesta OPTIONS preflight CORS
-    // non supportata dalle Web App di Google Apps Script.
     const res = await fetchWithTimeout(
-      url,
+      check.url,
       {
         method: 'POST',
         headers: {
@@ -182,18 +305,18 @@ export async function fetchWorkoutsFromSheet(
   webAppUrl: string,
   token: string,
 ): Promise<ApiFetchResult> {
-  const url = normalizeUrl(webAppUrl);
-  if (!isValidAppsScriptUrl(url)) {
-    return { ok: false, workouts: [], message: 'URL Web App non configurato o non valido.' };
+  const check = validateAppsScriptUrl(webAppUrl);
+  if (!check.ok) {
+    return { ok: false, workouts: [], message: check.reason || 'URL Web App non configurato o non valido.' };
   }
   if (!token.trim()) {
     return { ok: false, workouts: [], message: 'Token segreto non configurato.' };
   }
 
   try {
-    const target = new URL(url);
+    const target = new URL(check.url);
     target.searchParams.set('token', token.trim());
-    target.searchParams.set('_ts', String(Date.now())); // evita cache aggressive
+    target.searchParams.set('_ts', String(Date.now()));
 
     const res = await fetchWithTimeout(target.toString(), { method: 'GET' }, 18000);
     if (!res.ok) {
@@ -218,7 +341,7 @@ export async function fetchWorkoutsFromSheet(
         utente: String(w.utente || 'Anonimo'),
         nome_workout: String(w.nome_workout || 'Allenamento'),
         note: String(w.note || ''),
-        exercises: Array.isArray(w.exercises) ? w.exercises : [],
+        exercises: Array.isArray(w.exercises) ? w.exercises.map(decodeExerciseFromRemote) : [],
         syncStatus: 'synced',
         source: 'remote',
       }));

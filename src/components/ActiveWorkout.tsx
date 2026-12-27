@@ -3,35 +3,84 @@ import {
   Check,
   ChevronLeft,
   Clock,
+  MessageSquare,
   Plus,
-  Search,
+  Timer,
   Trash2,
   X,
 } from 'lucide-react';
-import { EXERCISE_SUGGESTIONS } from '../lib/exercises';
 import { triggerLightHaptic } from '../lib/haptics';
 import { formatClock, generateId } from '../lib/utils';
-import type { ActiveDraft, ExerciseItem, SetItem, WorkoutSetRemote } from '../types';
+import type {
+  ActiveDraft,
+  EquipmentType,
+  ExerciseCatalogItem,
+  ExerciseItem,
+  MuscleGroup,
+  SetItem,
+  SetType,
+  WorkoutSetRemote,
+} from '../types';
+import { ExercisePickerModal } from './ExercisePickerModal';
 
 interface ActiveWorkoutProps {
   draft: ActiveDraft;
+  allExercises: ExerciseCatalogItem[];
   defaultRestSec: number;
   autoStartRestTimer: boolean;
   vibrateEnabled: boolean;
   getLastSetsForExercise: (name: string) => { date: string; sets: WorkoutSetRemote[] } | null;
-  onUpdateDraft: (updater: ActiveDraft | null | ((prev: ActiveDraft | null) => ActiveDraft | null)) => void;
+  onCreateCustomExercise: (
+    name: string,
+    group: MuscleGroup,
+    equipment: EquipmentType,
+  ) => ExerciseCatalogItem;
+  onDeleteCustomExercise: (id: string) => void;
+  onUpdateDraft: (
+    updater: ActiveDraft | null | ((prev: ActiveDraft | null) => ActiveDraft | null),
+  ) => void;
   onStartRestTimer: (seconds: number) => void;
   onFinish: (draft: ActiveDraft) => Promise<void>;
   onMinimize: () => void;
   onDiscard: () => void;
 }
 
+const SET_TYPE_ORDER: SetType[] = ['normal', 'warmup', 'drop', 'failure'];
+
+function setTypeBadge(type: SetType | undefined, idx: number): { label: string; className: string } {
+  switch (type) {
+    case 'warmup':
+      return {
+        label: 'W',
+        className: 'bg-amber-500/20 text-amber-300 ring-1 ring-amber-500/40',
+      };
+    case 'drop':
+      return {
+        label: 'D',
+        className: 'bg-purple-500/20 text-purple-300 ring-1 ring-purple-500/40',
+      };
+    case 'failure':
+      return {
+        label: 'F',
+        className: 'bg-red-500/20 text-red-300 ring-1 ring-red-500/40',
+      };
+    default:
+      return {
+        label: String(idx + 1),
+        className: 'bg-zinc-800 text-zinc-300',
+      };
+  }
+}
+
 export function ActiveWorkout({
   draft,
+  allExercises,
   defaultRestSec,
   autoStartRestTimer,
   vibrateEnabled,
   getLastSetsForExercise,
+  onCreateCustomExercise,
+  onDeleteCustomExercise,
   onUpdateDraft,
   onStartRestTimer,
   onFinish,
@@ -42,24 +91,19 @@ export function ActiveWorkout({
     Math.max(0, Math.floor((Date.now() - new Date(draft.startedAt).getTime()) / 1000)),
   );
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [openNoteExId, setOpenNoteExId] = useState<string | null>(null);
+  const [openRestExId, setOpenRestExId] = useState<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - new Date(draft.startedAt).getTime()) / 1000)));
+      setElapsedSec(
+        Math.max(0, Math.floor((Date.now() - new Date(draft.startedAt).getTime()) / 1000)),
+      );
     }, 1000);
     return () => window.clearInterval(id);
   }, [draft.startedAt]);
-
-  const filteredSuggestions = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return EXERCISE_SUGGESTIONS;
-    return EXERCISE_SUGGESTIONS.filter(
-      (s) => s.name.toLowerCase().includes(q) || s.group.toLowerCase().includes(q),
-    );
-  }, [searchQuery]);
 
   const totalCompleted = useMemo(
     () => draft.exercises.reduce((acc, ex) => acc + ex.sets.filter((s) => s.completed).length, 0),
@@ -83,18 +127,29 @@ export function ActiveWorkout({
           peso_kg: defaultWeight,
           ripetizioni: defaultReps,
           completed: false,
+          setType: 'normal',
         },
       ],
     };
 
     onUpdateDraft((d) => (d ? { ...d, exercises: [...d.exercises, newExercise] } : d));
-    setSearchQuery('');
     setPickerOpen(false);
   };
 
   const removeExercise = (exId: string) => {
     onUpdateDraft((d) =>
       d ? { ...d, exercises: d.exercises.filter((ex) => ex.id !== exId) } : d,
+    );
+  };
+
+  const updateExerciseMeta = (exId: string, patch: Partial<Pick<ExerciseItem, 'note' | 'restSec'>>) => {
+    onUpdateDraft((d) =>
+      d
+        ? {
+            ...d,
+            exercises: d.exercises.map((ex) => (ex.id === exId ? { ...ex, ...patch } : ex)),
+          }
+        : d,
     );
   };
 
@@ -112,6 +167,7 @@ export function ActiveWorkout({
             peso_kg: last?.peso_kg ?? '',
             ripetizioni: last?.ripetizioni ?? '',
             completed: false,
+            setType: 'normal',
           };
           return { ...ex, sets: [...ex.sets, nextSet] };
         }),
@@ -138,7 +194,7 @@ export function ActiveWorkout({
   const updateSetField = (
     exId: string,
     setId: string,
-    patch: Partial<Pick<SetItem, 'peso_kg' | 'ripetizioni' | 'note' | 'completed'>>,
+    patch: Partial<Pick<SetItem, 'peso_kg' | 'ripetizioni' | 'note' | 'completed' | 'setType'>>,
   ) => {
     onUpdateDraft((d) => {
       if (!d) return d;
@@ -155,12 +211,19 @@ export function ActiveWorkout({
     });
   };
 
-  const toggleSetCompleted = (exId: string, s: SetItem) => {
+  const cycleSetType = (exId: string, s: SetItem) => {
+    const curr = s.setType || 'normal';
+    const next = SET_TYPE_ORDER[(SET_TYPE_ORDER.indexOf(curr) + 1) % SET_TYPE_ORDER.length];
+    updateSetField(exId, s.id, { setType: next });
+    void triggerLightHaptic(vibrateEnabled);
+  };
+
+  const toggleSetCompleted = (ex: ExerciseItem, s: SetItem) => {
     const nextDone = !s.completed;
-    updateSetField(exId, s.id, { completed: nextDone });
+    updateSetField(ex.id, s.id, { completed: nextDone });
     void triggerLightHaptic(vibrateEnabled);
     if (nextDone && autoStartRestTimer) {
-      onStartRestTimer(defaultRestSec);
+      onStartRestTimer(ex.restSec && ex.restSec >= 5 ? ex.restSec : defaultRestSec);
     }
   };
 
@@ -175,7 +238,6 @@ export function ActiveWorkout({
 
   return (
     <div className="min-h-full bg-zinc-950 pb-36">
-      {/* Header fisso comodo con una mano */}
       <header className="sticky top-0 z-20 border-b border-zinc-800/90 bg-zinc-950/95 px-3 pb-3 pt-safe backdrop-blur-md">
         <div className="mx-auto flex max-w-lg items-center justify-between gap-2">
           <button
@@ -205,7 +267,7 @@ export function ActiveWorkout({
               <span>·</span>
               <span>{totalCompleted} serie fatte</span>
               <span>·</span>
-              <span className="text-zinc-500">Bozza autosalvata</span>
+              <span className="text-zinc-500">Autosalvata</span>
             </div>
           </div>
 
@@ -221,6 +283,13 @@ export function ActiveWorkout({
       </header>
 
       <main className="mx-auto max-w-lg space-y-4 px-3 pt-4">
+        <p className="text-center text-[10px] text-zinc-500">
+          Tocca il numero di serie per cambiare tipo:{' '}
+          <span className="font-semibold text-amber-300">W</span> riscaldamento ·{' '}
+          <span className="font-semibold text-purple-300">D</span> dropset ·{' '}
+          <span className="font-semibold text-red-300">F</span> cedimento
+        </p>
+
         {draft.exercises.length === 0 ? (
           <div className="rounded-3xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center">
             <p className="text-sm font-medium text-zinc-300">Nessun esercizio ancora</p>
@@ -231,17 +300,21 @@ export function ActiveWorkout({
         ) : (
           draft.exercises.map((ex) => {
             const last = getLastSetsForExercise(ex.name);
+            const showNote = openNoteExId === ex.id || Boolean(ex.note);
+            const showRest = openRestExId === ex.id;
+            const effectiveRest = ex.restSec && ex.restSec >= 5 ? ex.restSec : defaultRestSec;
+
             return (
               <section
                 key={ex.id}
                 className="overflow-hidden rounded-3xl border border-zinc-800 bg-zinc-900/75"
               >
                 <div className="flex items-start justify-between gap-2 border-b border-zinc-800/80 px-4 py-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <h3 className="text-base font-bold text-zinc-100">{ex.name}</h3>
                     {last && (
                       <p className="mt-0.5 text-[11px] text-zinc-500">
-                        Ultima volta ({last.date}):{' '}
+                        Ultima ({last.date}):{' '}
                         {last.sets
                           .slice(0, 3)
                           .map((s) => `${s.peso_kg}kg×${s.ripetizioni}`)
@@ -249,19 +322,93 @@ export function ActiveWorkout({
                       </p>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => removeExercise(ex.id)}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-zinc-500 active:bg-red-500/15 active:text-red-400"
-                    aria-label={`Rimuovi ${ex.name}`}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setOpenRestExId(showRest ? null : ex.id)}
+                      className={`inline-flex h-8 items-center gap-1 rounded-lg px-2 text-[11px] font-mono font-semibold ${
+                        ex.restSec
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'text-zinc-500 active:bg-zinc-800'
+                      }`}
+                      aria-label="Recupero esercizio"
+                    >
+                      <Timer className="h-3.5 w-3.5" />
+                      {effectiveRest}s
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOpenNoteExId(openNoteExId === ex.id ? null : ex.id)}
+                      className={`flex h-8 w-8 items-center justify-center rounded-lg ${
+                        ex.note
+                          ? 'bg-sky-500/15 text-sky-300'
+                          : 'text-zinc-500 active:bg-zinc-800'
+                      }`}
+                      aria-label="Nota esercizio"
+                    >
+                      <MessageSquare className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeExercise(ex.id)}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 active:bg-red-500/15 active:text-red-400"
+                      aria-label={`Rimuovi ${ex.name}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
 
+                {showRest && (
+                  <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-800/70 bg-zinc-950/60 px-3 py-2">
+                    <span className="text-[11px] text-zinc-400 mr-1">Recupero:</span>
+                    {[60, 90, 120, 150, 180, 240].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => {
+                          updateExerciseMeta(ex.id, { restSec: sec });
+                          setOpenRestExId(null);
+                        }}
+                        className={`rounded-lg px-2 py-1 text-[11px] font-semibold ${
+                          ex.restSec === sec
+                            ? 'bg-emerald-500 text-zinc-950'
+                            : 'bg-zinc-800 text-zinc-300'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                    {ex.restSec && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateExerciseMeta(ex.id, { restSec: undefined });
+                          setOpenRestExId(null);
+                        }}
+                        className="rounded-lg px-2 py-1 text-[11px] text-zinc-500"
+                      >
+                        Default
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {showNote && (
+                  <div className="border-b border-zinc-800/70 bg-zinc-950/40 px-3 py-2">
+                    <input
+                      type="text"
+                      value={ex.note || ''}
+                      onChange={(e) => updateExerciseMeta(ex.id, { note: e.target.value })}
+                      placeholder="Nota per questo esercizio (es. presa stretta, fermo 1s)..."
+                      className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
                 <div className="px-3 py-2">
-                  <div className="grid grid-cols-[36px_1fr_1fr_48px_30px] items-center gap-2 px-1 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                    <span className="text-center">#</span>
+                  <div className="grid grid-cols-[40px_1fr_1fr_48px_28px] items-center gap-2 px-1 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                    <span className="text-center">Tipo</span>
                     <span className="text-center">Kg</span>
                     <span className="text-center">Reps</span>
                     <span className="text-center">Fatta</span>
@@ -269,62 +416,72 @@ export function ActiveWorkout({
                   </div>
 
                   <div className="space-y-2">
-                    {ex.sets.map((s, idx) => (
-                      <div
-                        key={s.id}
-                        className={`grid grid-cols-[36px_1fr_1fr_48px_30px] items-center gap-2 rounded-2xl px-1 py-1 transition-colors ${
-                          s.completed ? 'bg-emerald-500/10' : ''
-                        }`}
-                      >
-                        <span className="text-center font-mono text-xs font-semibold text-zinc-400">
-                          {idx + 1}
-                        </span>
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          value={s.peso_kg}
-                          onChange={(e) =>
-                            updateSetField(ex.id, s.id, { peso_kg: e.target.value })
-                          }
-                          placeholder={last?.sets[idx]?.peso_kg ? String(last.sets[idx].peso_kg) : '0'}
-                          className="h-11 w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 text-center font-mono text-base font-semibold text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
-                        />
-                        <input
-                          type="number"
-                          inputMode="numeric"
-                          value={s.ripetizioni}
-                          onChange={(e) =>
-                            updateSetField(ex.id, s.id, { ripetizioni: e.target.value })
-                          }
-                          placeholder={
-                            last?.sets[idx]?.ripetizioni
-                              ? String(last.sets[idx].ripetizioni)
-                              : '0'
-                          }
-                          className="h-11 w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 text-center font-mono text-base font-semibold text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => toggleSetCompleted(ex.id, s)}
-                          aria-label={s.completed ? 'Segna serie da fare' : 'Segna serie completata'}
-                          className={`mx-auto flex h-11 w-11 items-center justify-center rounded-xl transition-all active:scale-95 ${
-                            s.completed
-                              ? 'bg-emerald-500 text-zinc-950 shadow-md shadow-emerald-900/50'
-                              : 'border border-zinc-700 bg-zinc-800/80 text-zinc-400'
+                    {ex.sets.map((s, idx) => {
+                      const badge = setTypeBadge(s.setType, idx);
+                      return (
+                        <div
+                          key={s.id}
+                          className={`grid grid-cols-[40px_1fr_1fr_48px_28px] items-center gap-2 rounded-2xl px-1 py-1 transition-colors ${
+                            s.completed ? 'bg-emerald-500/10' : ''
                           }`}
                         >
-                          <Check className="h-5 w-5" strokeWidth={2.8} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => removeSet(ex.id, s.id)}
-                          className="mx-auto flex h-8 w-7 items-center justify-center rounded-lg text-zinc-600 active:text-red-400"
-                          aria-label="Rimuovi serie"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                          <button
+                            type="button"
+                            onClick={() => cycleSetType(ex.id, s)}
+                            className={`mx-auto flex h-9 w-9 items-center justify-center rounded-xl font-mono text-xs font-bold active:scale-95 ${badge.className}`}
+                            aria-label="Cambia tipo serie"
+                          >
+                            {badge.label}
+                          </button>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={s.peso_kg}
+                            onChange={(e) =>
+                              updateSetField(ex.id, s.id, { peso_kg: e.target.value })
+                            }
+                            placeholder={
+                              last?.sets[idx]?.peso_kg ? String(last.sets[idx].peso_kg) : '0'
+                            }
+                            className="h-11 w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 text-center font-mono text-base font-semibold text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                          />
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            value={s.ripetizioni}
+                            onChange={(e) =>
+                              updateSetField(ex.id, s.id, { ripetizioni: e.target.value })
+                            }
+                            placeholder={
+                              last?.sets[idx]?.ripetizioni
+                                ? String(last.sets[idx].ripetizioni)
+                                : '0'
+                            }
+                            className="h-11 w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 text-center font-mono text-base font-semibold text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => toggleSetCompleted(ex, s)}
+                            aria-label={s.completed ? 'Segna serie da fare' : 'Segna serie completata'}
+                            className={`mx-auto flex h-11 w-11 items-center justify-center rounded-xl transition-all active:scale-95 ${
+                              s.completed
+                                ? 'bg-emerald-500 text-zinc-950 shadow-md shadow-emerald-900/50'
+                                : 'border border-zinc-700 bg-zinc-800/80 text-zinc-400'
+                            }`}
+                          >
+                            <Check className="h-5 w-5" strokeWidth={2.8} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeSet(ex.id, s.id)}
+                            className="mx-auto flex h-8 w-6 items-center justify-center rounded-lg text-zinc-600 active:text-red-400"
+                            aria-label="Rimuovi serie"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
 
                   <button
@@ -357,9 +514,7 @@ export function ActiveWorkout({
           <textarea
             rows={2}
             value={draft.note}
-            onChange={(e) =>
-              onUpdateDraft((d) => (d ? { ...d, note: e.target.value } : d))
-            }
+            onChange={(e) => onUpdateDraft((d) => (d ? { ...d, note: e.target.value } : d))}
             placeholder="Es. Sensazioni, pump, carichi da aumentare la prossima volta..."
             className="w-full resize-none rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-emerald-500 focus:outline-none"
           />
@@ -398,71 +553,14 @@ export function ActiveWorkout({
         </div>
       </main>
 
-      {/* Modale selezione esercizio */}
       {pickerOpen && (
-        <div className="fixed inset-0 z-50 flex flex-col justify-end bg-black/70 backdrop-blur-sm">
-          <div className="mx-auto flex max-h-[82vh] w-full max-w-lg flex-col rounded-t-3xl border border-zinc-800 bg-zinc-900 pb-safe">
-            <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3.5">
-              <h3 className="text-base font-bold text-zinc-100">Aggiungi esercizio</h3>
-              <button
-                type="button"
-                onClick={() => setPickerOpen(false)}
-                className="rounded-xl bg-zinc-800 p-2 text-zinc-300"
-                aria-label="Chiudi"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="p-3">
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (searchQuery.trim()) addExercise(searchQuery);
-                }}
-                className="flex gap-2"
-              >
-                <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
-                  <input
-                    type="text"
-                    autoFocus
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Cerca o scrivi un nuovo esercizio..."
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 py-2.5 pl-9 pr-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-                {searchQuery.trim() && (
-                  <button
-                    type="submit"
-                    className="shrink-0 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-bold text-zinc-950"
-                  >
-                    Aggiungi
-                  </button>
-                )}
-              </form>
-            </div>
-
-            <div className="flex-1 overflow-y-auto px-3 pb-4">
-              <div className="space-y-1.5">
-                {filteredSuggestions.map((s) => (
-                  <button
-                    key={s.name}
-                    type="button"
-                    onClick={() => addExercise(s.name)}
-                    className="flex w-full items-center justify-between rounded-2xl border border-zinc-800/80 bg-zinc-950/70 px-4 py-3 text-left active:border-emerald-500/50 active:bg-zinc-800"
-                  >
-                    <span className="text-sm font-medium text-zinc-100">{s.name}</span>
-                    <span className="rounded-lg bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-400">
-                      {s.group}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
+        <ExercisePickerModal
+          exercises={allExercises}
+          onSelect={addExercise}
+          onCreateCustom={onCreateCustomExercise}
+          onDeleteCustom={onDeleteCustomExercise}
+          onClose={() => setPickerOpen(false)}
+        />
       )}
     </div>
   );
