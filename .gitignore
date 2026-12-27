@@ -1,0 +1,11 @@
+node_modules
+dist
+tsconfig.tsbuildinfo
+.DS_Store
+*.local
+android/.gradle
+android/app/build
+android/local.properties
+android/captures
+*.keystore
+*.jks
